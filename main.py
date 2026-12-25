@@ -63,7 +63,10 @@ def on_batch(state, batch):
         x100 = _value_x100(state, mint, holding)
         if x100 is None:
             continue
-        if x100 >= TAKE_PROFIT_X100 or x100 <= STOP_LOSS_X100:
+        # A stale curve that never graduated is dead weight: leave
+        # after three entry windows even between the price exits.
+        stale = state.slot - seen.get(mint, state.slot) > MAX_AGE_SLOTS * 3
+        if x100 >= TAKE_PROFIT_X100 or x100 <= STOP_LOSS_X100 or stale:
             orders.append({"side": "sell", "mint": mint,
                            "token_amount": holding.token_amount,
                            "max_slippage_bps": SLIPPAGE_BPS})
@@ -88,7 +91,9 @@ def on_batch(state, batch):
         if cap < MIN_CAP:
             continue
         amount = min(cap, STAKE)
-        if free < amount + tx:
+        # Keep one extra tx fee in reserve so a later exit order
+        # is never stranded for want of fee cash.
+        if free < amount + tx * 2:
             break
         orders.append({"side": "buy", "mint": mint,
                        "quote_lamports": amount,
