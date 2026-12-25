@@ -18,12 +18,16 @@ import makefun_bot  # noqa: E402
 SOL = makefun_bot.LAMPORTS_PER_SOL
 STAKE = SOL // 25              # 0.04 SOL per coin
 MIN_CAP = SOL // 200           # skip dust-sized caps
-MIN_TRADES = 20                # eight trades is noise, twenty is a crowd
+MIN_TRADES = 20                # eight trades is noise; twenty is a crowd
 MIN_REAL_QUOTE = SOL * 3 // 4  # 0.75 SOL of real reserves first
 MAX_AGE_SLOTS = 6000           # fresh curves, time enough to prove it
 TAKE_PROFIT_X100 = 180
 STOP_LOSS_X100 = 45
 SLIPPAGE_BPS = 3000
+
+# Sanity: exits must bracket entry, stake stays small.
+assert STOP_LOSS_X100 < 100 < TAKE_PROFIT_X100
+assert STAKE * 10 < SOL
 
 seen = {}        # mint -> slot first seen
 decided = set()  # mints already bought or passed for good
