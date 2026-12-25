@@ -1,10 +1,8 @@
-"""Confirmation-gated pump.fun paper trader.
+"""Pump.fun confirmation bot (paper trading).
 
-Operating idea, in one breath: ignore a brand-new curve until
-other buyers have already shown up in size, take a modest
-position, then leave on a pre-set gain, a pre-set loss, or
-old age.  Nothing here talks to a wallet; a replay harness
-feeds batches in and collects the orders handed back.
+Wait for follow-through instead of chasing a fresh mint: a curve must
+show real trades and real SOL before we take one small position, and
+each mint gets at most one round trip, ever.
 """
 
 import os
@@ -15,147 +13,118 @@ sys.path.insert(0, os.path.join(_HERE, "vendor"))
 
 import makefun_bot  # noqa: E402
 
-# --- tuning knobs -------------------------------------------------
-# All money amounts are lamports.  Percentages for the exit
-# band are stored multiplied by 100 to keep arithmetic integral.
-UNIT = makefun_bot.LAMPORTS_PER_SOL
-POSITION_SIZE = UNIT // 25          # 0.04 SOL
-SMALLEST_ACCEPTABLE_CAP = UNIT // 200
-CROWD_SIZE = 20                     # trades required pre-entry
-RESERVE_FLOOR = UNIT * 3 // 4       # 0.75 SOL real quote reserves
-ENTRY_WINDOW_SLOTS = 6000
-GAIN_EXIT_PCT = 180                 # 1.80x cost
-LOSS_EXIT_PCT = 45                  # 0.45x cost
-TOLERATED_SLIPPAGE_BPS = 3000
+LAMPORTS_PER_SOL = makefun_bot.LAMPORTS_PER_SOL
+
+STAKE = LAMPORTS_PER_SOL * 4 // 100          # 0.04 SOL per entry
+MIN_CAP = LAMPORTS_PER_SOL // 200            # skip dust-sized buy caps
+MIN_TRADES = 20                              # confirmation: activity
+MIN_REAL_QUOTE = LAMPORTS_PER_SOL * 3 // 4   # confirmation: 0.75 SOL in
+ENTRY_WINDOW = 6_000                         # slots; only young curves
+MAX_HOLD = 18_000                            # slots; stale-curve exit
+TAKE_PROFIT_X = 1.8
+STOP_LOSS_X = 0.45
+SLIPPAGE_BPS = 3_000                         # curves move fast
+FEE_RESERVE = 2                              # tx fees kept aside on entry
+
+_first_seen = {}   # mint -> slot where we first noticed it
+_acted_on = set()  # mints already bought or sold: never touch again
 
 
-class ConfirmationBook:
-    """Mutable memory carried from one replay batch to the next."""
+def _note_sightings(state, batch):
+    for event in batch.get("events", []):
+        mint = event.get("mint")
+        if mint and mint not in _first_seen:
+            _first_seen[mint] = state.slot
+    for mint in state.curves:
+        _first_seen.setdefault(mint, state.slot)
 
-    def __init__(self):
-        self.first_seen_at = {}   # mint -> slot of its CreateEvent
-        self.judged = set()       # bought already, or ruled out forever
-        self.exited = set()       # sell order already emitted
 
-    # -- intake ----------------------------------------------------
-    def register_creations(self, state, batch):
-        for event in batch["events"]:
-            if event["event"] != "CreateEvent":
-                continue
-            self.first_seen_at.setdefault(event["mint"], state.slot)
+def _value_lamports(curve, holding):
+    """Spot value of a holding at the virtual-reserve price."""
+    if curve is None or curve.virtual_token_reserves <= 0:
+        return 0
+    return (holding.token_amount * curve.virtual_quote_reserves
+            // curve.virtual_token_reserves)
 
-    # -- valuation -------------------------------------------------
-    @staticmethod
-    def mark_percent(state, mint, holding):
-        """Current value as a percentage of cost, or None if unknowable."""
+
+def _age_slots(state, mint):
+    return state.slot - _first_seen.get(mint, state.slot)
+
+
+def _exit_orders(state, budget):
+    """Sell holdings at take-profit, stop-loss, or stale age."""
+    orders = []
+    for mint, holding in list(state.positions.items()):
+        if len(orders) >= budget:
+            break
+        if holding.token_amount <= 0:
+            continue
         curve = state.curves.get(mint)
-        if curve is None:
-            return None
-        if curve.virtual_token_reserves <= 0 or holding.cost_lamports <= 0:
-            return None
-        marked = (
-            holding.token_amount
-            * curve.virtual_quote_reserves
-            // curve.virtual_token_reserves
-        )
-        return marked * 100 // holding.cost_lamports
-
-    # -- selling ---------------------------------------------------
-    def collect_exits(self, state, order_budget):
-        outgoing = []
-        for mint, holding in list(state.positions.items()):
-            if len(outgoing) >= order_budget:
-                break
-            if mint in self.exited:
-                continue
-            curve = state.curves.get(mint)
-            if curve is None or curve.complete:
-                continue
-            pct = self.mark_percent(state, mint, holding)
-            if pct is None:
-                continue
-            born = self.first_seen_at.get(mint, state.slot)
-            too_old = state.slot - born > ENTRY_WINDOW_SLOTS * 3
-            if pct >= GAIN_EXIT_PCT or pct <= LOSS_EXIT_PCT or too_old:
-                outgoing.append(
-                    {
-                        "side": "sell",
-                        "mint": mint,
-                        "token_amount": holding.token_amount,
-                        "max_slippage_bps": TOLERATED_SLIPPAGE_BPS,
-                    }
-                )
-                self.exited.add(mint)
-        return outgoing
-
-    # -- buying ----------------------------------------------------
-    def collect_entries(self, state, order_budget, room, cash, fee):
-        outgoing = []
-        for mint, born in list(self.first_seen_at.items()):
-            if len(outgoing) >= order_budget or room <= 0:
-                break
-            if mint in self.judged or mint in state.positions:
-                continue
-            if state.slot - born > ENTRY_WINDOW_SLOTS:
-                self.judged.add(mint)
-                continue
-            curve = state.curves.get(mint)
-            if curve is None or curve.complete:
-                self.judged.add(mint)
-                continue
-            # Not proven yet is not the same as disproven: leave
-            # the mint unjudged so a later batch can reconsider it.
-            if curve.trades < CROWD_SIZE:
-                continue
-            if curve.real_quote_reserves < RESERVE_FLOOR:
-                continue
-            ceiling = state.max_buy_lamports(mint)
-            if ceiling < SMALLEST_ACCEPTABLE_CAP:
-                continue
-            spend = min(ceiling, POSITION_SIZE)
-            # Hold back two fees: one pays for this buy, the
-            # other stays available for the eventual sell.
-            if cash < spend + fee * 2:
-                break
-            outgoing.append(
-                {
-                    "side": "buy",
-                    "mint": mint,
-                    "quote_lamports": spend,
-                    "max_slippage_bps": TOLERATED_SLIPPAGE_BPS,
-                }
-            )
-            self.judged.add(mint)
-            cash -= spend + fee
-            room -= 1
-        return outgoing
-
-    # -- one batch -------------------------------------------------
-    def handle(self, state, batch):
-        self.register_creations(state, batch)
-        caps = state.hello["caps"]
-        per_batch = caps["max_orders_per_batch"]
-        room = caps["max_open_positions"] - state.committed_position_count()
-
-        # Sells are assembled ahead of buys so that, when the
-        # per-batch order allowance is tight, leaving a position
-        # is never crowded out by opening a new one.
-        orders = self.collect_exits(state, per_batch)
-        orders += self.collect_entries(
-            state,
-            per_batch - len(orders),
-            room,
-            state.free_cash_lamports(),
-            state.tx_fee_lamports(),
-        )
-        return orders
+        if curve is None and _age_slots(state, mint) <= MAX_HOLD:
+            continue  # no data: value 0 would fake a stop-loss
+        value = _value_lamports(curve, holding)
+        cost = holding.cost_lamports
+        hit_target = cost > 0 and value >= cost * TAKE_PROFIT_X
+        hit_stop = cost > 0 and value <= cost * STOP_LOSS_X
+        if not (hit_target or hit_stop or _age_slots(state, mint) > MAX_HOLD):
+            continue
+        orders.append({"side": "sell", "mint": mint,
+                       "token_amount": holding.token_amount,
+                       "max_slippage_bps": SLIPPAGE_BPS})
+        _acted_on.add(mint)
+    return orders
 
 
-_BOOK = ConfirmationBook()
+def _confirmed(state, mint, curve):
+    return (not curve.complete
+            and curve.trades >= MIN_TRADES
+            and curve.real_quote_reserves >= MIN_REAL_QUOTE
+            and _age_slots(state, mint) <= ENTRY_WINDOW)
+
+
+def _entry_orders(state, budget, open_slots):
+    """Buy confirmed curves, strongest real-quote backing first."""
+    if budget <= 0 or open_slots <= 0:
+        return []
+    candidates = [(mint, curve) for mint, curve in state.curves.items()
+                  if mint not in _acted_on
+                  and mint not in state.positions
+                  and _confirmed(state, mint, curve)]
+    candidates.sort(key=lambda item: (item[1].real_quote_reserves,
+                                      item[1].trades), reverse=True)
+    spendable = (state.free_cash_lamports()
+                 - FEE_RESERVE * state.tx_fee_lamports())
+    orders, planned = [], 0
+    for mint, _curve in candidates:
+        if len(orders) >= budget or len(orders) >= open_slots:
+            break
+        cap = state.max_buy_lamports(mint)
+        if cap < MIN_CAP:
+            continue
+        amount = min(STAKE, cap)
+        if planned + amount > spendable:
+            continue
+        orders.append({"side": "buy", "mint": mint,
+                       "quote_lamports": amount,
+                       "max_slippage_bps": SLIPPAGE_BPS})
+        _acted_on.add(mint)
+        planned += amount
+    return orders
 
 
 def on_batch(state, batch):
-    return _BOOK.handle(state, batch)
+    """One decision round: exits first, then fill spare capacity."""
+    _note_sightings(state, batch)
+    caps = state.hello.get("caps", {})
+    max_orders = caps.get("max_orders_per_batch", 0)
+    if max_orders <= 0:
+        return []
+    orders = _exit_orders(state, max_orders)
+    # Sells sent now have not settled, so they free no slot this batch.
+    open_slots = caps.get("max_open_positions", 0) \
+        - state.committed_position_count()
+    orders += _entry_orders(state, max_orders - len(orders), open_slots)
+    return orders[:max_orders]
 
 
 if __name__ == "__main__":
